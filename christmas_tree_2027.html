@@ -1,0 +1,1252 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<title>ASCII Tree 2027</title>
+<style>
+html,body{margin:0;padding:0;background:#2c3444;overflow:hidden;height:100%}
+canvas{display:block;width:100vw;height:100vh;height:100dvh;touch-action:none;cursor:pointer}
+</style>
+</head>
+<body>
+<canvas id="c"></canvas>
+<script>
+'use strict';
+
+/* ---------- maths ---------- */
+const TAU = Math.PI * 2;
+const clamp = (x, a = 0, b = 1) => x < a ? a : x > b ? b : x;
+const lerp = (a, b, k) => a + (b - a) * k;
+const smooth = x => { x = clamp(x); return x * x * (3 - 2 * x); };
+const easeOut = x => 1 - Math.pow(1 - clamp(x), 3);
+const easeBack = (x, s = 1.7) => { x = clamp(x) - 1; return 1 + (s + 1) * x * x * x + s * x * x; };
+const easeInOutBack = x => {
+  x = clamp(x);
+  const c = 1.9;
+  return x < 0.5
+    ? (Math.pow(2 * x, 2) * ((c + 1) * 2 * x - c)) / 2
+    : (Math.pow(2 * x - 2, 2) * ((c + 1) * (2 * x - 2) + c) + 2) / 2;
+};
+const ease15 = x => x < 0.5 ? 0.5 * Math.pow(2 * x, 1.5) : 1 - 0.5 * Math.pow(2 * (1 - x), 1.5);
+const inv15 = y => y < 0.5 ? 0.5 * Math.pow(2 * y, 1 / 1.5) : 1 - 0.5 * Math.pow(2 * (1 - y), 1 / 1.5);
+function hash(a, b = 0, c = 0) {
+  let h = Math.imul(a | 0, 374761393) ^ Math.imul(b | 0, 668265263) ^ Math.imul(c | 0, 1442695041);
+  h = Math.imul(h ^ (h >>> 13), 1274126177);
+  return ((h ^ (h >>> 16)) >>> 0) / 4294967296;
+}
+function mulberry(seed) {
+  return () => {
+    seed = seed + 0x6D2B79F5 | 0;
+    let t = Math.imul(seed ^ seed >>> 15, 1 | seed);
+    t = t + Math.imul(t ^ t >>> 7, 61 | t) ^ t;
+    return ((t ^ t >>> 14) >>> 0) / 4294967296;
+  };
+}
+const rnd = mulberry(20270101);
+
+/* ---------- colour cache ---------- */
+const colourCache = new Map();
+function hsl(h, s, l, a = 1) {
+  h = ((Math.round(h / 3) * 3) % 360 + 360) % 360;
+  s = Math.round(clamp(s, 0, 100) / 4) * 4;
+  l = Math.round(clamp(l, 0, 100) / 2) * 2;
+  a = Math.round(clamp(a) * 20) / 20;
+  const key = ((h * 101 + s) * 101 + l) * 21 + Math.round(a * 20);
+  let v = colourCache.get(key);
+  if (!v) { v = 'hsla(' + h + ',' + s + '%,' + l + '%,' + a + ')'; colourCache.set(key, v); }
+  return v;
+}
+function hslRgb(h, s, l) {
+  const k = n => (n + h / 30) % 12;
+  const a = s * Math.min(l, 1 - l);
+  const f = n => 255 * (l - a * Math.max(-1, Math.min(k(n) - 3, 9 - k(n), 1)));
+  return [f(0), f(8), f(4)];
+}
+const TREE_COL = [];
+(function () {
+  const white = hslRgb(46, 0.04, 0.97);
+  for (let L = 0; L < 32; L++) for (let j = 0; j < 4; j++) for (let w = 0; w < 5; w++) {
+    const k = L / 31;
+    const g = hslRgb(145 + j * 3.4, (72 - 22 * k) / 100, (4 + 66 * k) / 100);
+    const m = g.map((v, i) => Math.round(lerp(v, white[i], w / 4)));
+    TREE_COL.push('rgb(' + m.join(',') + ')');
+  }
+})();
+const HUES = [318, 282, 228, 190, 150, 56, 38, 56, 150, 190, 228, 282];
+function ramp(u) {
+  u = ((u % 1) + 1) % 1;
+  const x = u * HUES.length;
+  const i = Math.floor(x);
+  return lerp(HUES[i % 12], HUES[(i + 1) % 12], x - i);
+}
+function lightColour(h, l, a = 1) {
+  if (h >= 30 && h <= 65) return hsl(clamp(h, 38, 50), 66, l - 5, a);
+  return hsl(h, 100, l, a);
+}
+
+/* ---------- grid ---------- */
+const canvas = document.getElementById('c');
+const ctx = canvas.getContext('2d');
+const off = document.createElement('canvas');
+const octx = off.getContext('2d');
+let SR, stageTop, W, H, DPR, PW, CW, CH, AR, cols, rows, ox, cx;
+let chars, colr, depth, winner, winZ, yearNear;
+let floorRow, baseRow, tipRow, treeH, starRow, tilt, bg;
+
+function layout() {
+  W = canvas.clientWidth || window.innerWidth;
+  H = canvas.clientHeight || window.innerHeight;
+  DPR = Math.min(window.devicePixelRatio || 1, 2);
+  PW = Math.min(W, H * 0.61);
+  CW = PW / 124;
+  CH = CW * 1.62;
+  AR = CW / CH;
+  rows = Math.floor(H / CH);
+  SR = Math.min(rows, Math.floor(PW * 4 / 3 / CH));
+  stageTop = Math.floor((rows - Math.min(rows, SR * 1.23)) / 2);
+  const extra = Math.max(0, Math.ceil((W - PW) / 2 / CW));
+  cols = 124 + extra * 2;
+  ox = (W - PW) / 2 - extra * CW;
+  cx = extra + 61.5;
+  const n = cols * rows;
+  chars = new Array(n);
+  colr = new Array(n);
+  depth = new Float32Array(n);
+  winner = new Int32Array(n);
+  winZ = new Float32Array(n);
+  yearNear = new Uint8Array(n);
+  floorRow = stageTop + SR * 0.87;
+  baseRow = stageTop + SR * 0.755;
+  tipRow = stageTop + SR * 0.375;
+  treeH = baseRow - tipRow;
+  starRow = Math.round(tipRow) - 2;
+  tilt = 0.17 * AR;
+  buildGreeting();
+  canvas.width = off.width = Math.round(W * DPR);
+  canvas.height = off.height = Math.round(H * DPR);
+  bg = ctx.createLinearGradient(0, 0, 0, canvas.height);
+  bg.addColorStop(0, '#080b16');
+  bg.addColorStop(0.55, '#0f1422');
+  bg.addColorStop(0.86, '#1c2333');
+  bg.addColorStop(1, '#2c3444');
+}
+function put(x, y, ch, colour, z) {
+  x = Math.round(x);
+  y = Math.round(y);
+  if (x < 0 || y < 0 || x >= cols || y >= rows) return;
+  const i = y * cols + x;
+  if (z >= depth[i]) { depth[i] = z; chars[i] = ch; colr[i] = colour; }
+}
+
+/* ---------- tree point cloud ---------- */
+const RMAX = 0.31 * 124;
+const TIERS = [
+  { b: 0.00, t: 0.28, rel: 1.08, n: 13, cut: 0.20 },
+  { b: 0.19, t: 0.44, rel: 0.84, n: 11, cut: 0.22 },
+  { b: 0.36, t: 0.59, rel: 0.67, n: 9, cut: 0.26 },
+  { b: 0.52, t: 0.73, rel: 0.51, n: 8, cut: 0.30 },
+  { b: 0.67, t: 0.86, rel: 0.36, n: 7, cut: 0.34 },
+  { b: 0.81, t: 1.00, rel: 0.22, n: 6, cut: 0.38 }
+];
+for (const T of TIERS) {
+  T.R = RMAX * T.rel / 1.08;
+  T.off = rnd() * TAU;
+  T.lobes = [];
+  for (let i = 0; i < T.n; i++) T.lobes.push({ len: 0.82 + rnd() * 0.22, bri: 0.78 + rnd() * 0.4, droop: 0.7 + rnd() * 0.7 });
+}
+function lobeAt(T, a) {
+  const x = ((((a + T.off) / TAU) % 1) + 1) % 1 * T.n;
+  const i = Math.floor(x) % T.n;
+  const p = (x - Math.floor(x)) * 2 - 1;
+  const L = T.lobes[i];
+  return { reach: L.len * (1 - T.cut * Math.pow(Math.abs(p), 1.8)), bri: L.bri * (1 - 0.35 * Math.pow(Math.abs(p), 3)), droop: L.droop * (1 - 0.5 * p * p) };
+}
+const widthAt = f => RMAX * (1 - 0.86 * clamp(f));
+const birthOf = f => 1.8 + 4.35 * inv15(clamp(f / 1.12));
+const growthF = t => ease15(clamp((t - 1.8) / 4.35)) * 1.12;
+
+const NB = 150000;
+const pF = new Float32Array(NB), pR = new Float32Array(NB), pS = new Float32Array(NB), pC = new Float32Array(NB);
+const pD = new Float32Array(NB), pB = new Float32Array(NB), pFrost = new Float32Array(NB), pBirth = new Float32Array(NB);
+const pA = new Float32Array(NB), pTier = new Uint8Array(NB), pFlag = new Uint8Array(NB);
+(function () {
+  const weights = TIERS.map(T => T.R * (T.t - T.b) + 1);
+  const total = weights.reduce((a, b) => a + b);
+  let acc = 0, tier = 0;
+  for (let i = 0; i < NB; i++) {
+    while (tier < 5 && i / NB > (acc + weights[tier]) / total) { acc += weights[tier]; tier++; }
+    const T = TIERS[tier];
+    const a = rnd() * TAU;
+    const L = lobeAt(T, a);
+    const core = rnd() < 0.3;
+    let v, u;
+    if (core) {
+      v = rnd() * 0.9;
+      u = Math.sqrt(rnd()) * 0.85;
+    } else {
+      const ring = Math.floor(rnd() * 4);
+      v = clamp([0.02, 0.22, 0.45, 0.70][ring] + (rnd() - 0.5) * 0.14);
+      u = 1 - Math.pow(rnd(), 1.8) * 0.65;
+    }
+    const sprig = hash(Math.floor(a * T.R * 0.55), tier, 9);
+    const tuft = !core && u > 0.8 && rnd() < 0.5 ? sprig * sprig * 4.5 * rnd() : 0;
+    const r = T.R * (1 - 0.62 * v) * u * L.reach + tuft;
+    const f = T.b + v * (T.t - T.b);
+    pF[i] = f;
+    pR[i] = r;
+    pA[i] = a;
+    pS[i] = Math.sin(a);
+    pC[i] = Math.cos(a);
+    pD[i] = u * u * u * (1 - v) * (1.2 + T.R * 0.09) * L.droop + (rnd() - 0.5) * 1.5;
+    let b = (0.4 + 0.75 * Math.pow(u, 2)) * L.bri;
+    b *= 1 - 0.62 * smooth((v - 0.4) / 0.36);
+    b *= 0.72 + 0.56 * hash(Math.floor(a * T.R * 0.8), Math.floor(v * 11), tier);
+    b *= 1 + 0.24 * Math.sin(a * (T.n * 5) + tier * 2.3) + (rnd() - 0.5) * 0.12;
+    if (core) b *= 0.35;
+    pB[i] = b;
+    const clump = Math.sin(a * 17 + tier * 5) + Math.sin(a * 29 + v * 23);
+    pFrost[i] = (!core && u > 0.82 && v < 0.36 && clump > 0.35) ? clamp((u - 0.82) / 0.13) : 0;
+    pBirth[i] = birthOf(f);
+    pTier[i] = tier;
+    pFlag[i] = (!core && u > 0.93 && v < 0.1 && L.reach > 0.85) ? 1 : 0;
+  }
+})();
+
+/* ---------- lights ---------- */
+const lights = [];
+const F_END = -0.303;
+function switchOn(f, a) {
+  const ph = (1 - f) / (1 - F_END);
+  const am = a % Math.PI;
+  const m = Math.ceil((ph * 8 * Math.PI - am) / Math.PI);
+  return 5.95 + 3 * Math.min(1, (am + m * Math.PI) / (8 * Math.PI));
+}
+function addLight(ti, a, v, u, kind, extra) {
+  const T = TIERS[ti];
+  const L = lobeAt(T, a);
+  const f = T.b + v * (T.t - T.b);
+  const r = T.R * (1 - 0.62 * v) * u * L.reach;
+  const d = u * u * u * (1 - v) * (1.2 + T.R * 0.09) * L.droop + extra;
+  lights.push({ a, f, r, d, kind, on: switchOn(f, a), tier: ti, seed: rnd() });
+}
+(function () {
+  TIERS.forEach((T, ti) => {
+    const swags = Math.max(3, Math.round(T.n / 2));
+    const count = Math.round(T.R * 3.2);
+    for (let i = 0; i < count; i++) {
+      const a = i / count * TAU;
+      const sag = Math.abs(Math.sin(a * swags / 2));
+      addLight(ti, a, 0.34 - 0.24 * sag, 1.02, 0, 0);
+    }
+    for (let i = 0; i < Math.round(T.R * 1.6) + 5; i++) {
+      addLight(ti, rnd() * TAU, rnd() * 0.65, 1.03, rnd() < 0.65 ? 1 : 2, 0);
+    }
+  });
+})();
+const tierLit = TIERS.map((T, i) => 5.95 + 3 * ((1 - T.b) / 1.36) + 0.45);
+
+/* ---------- baubles ---------- */
+const baubles = [];
+TIERS.forEach((T, ti) => {
+  const n = [9, 8, 7, 5, 4, 3][ti];
+  const start = rnd() * TAU;
+  for (let i = 0; i < n; i++) {
+    const a = start + i / n * TAU + (rnd() - 0.5) * 0.4;
+    const L = lobeAt(T, a);
+    const v = i % 2 ? 0.36 + rnd() * 0.12 : 0.05 + rnd() * 0.1;
+    const f = T.b + v * (T.t - T.b);
+    baubles.push({ a, f, r: T.R * (1 - 0.62 * v) * L.reach * 1.02, d: (1 - v) * (1.2 + T.R * 0.09) * L.droop * 0.8, big: ti < 4, hue: i % 3 === 2 ? 42 : 354, birth: birthOf(f) + 0.2 + rnd() * 0.2 });
+  }
+});
+
+/* ---------- gifts ---------- */
+const GIFTS = [
+  { w: 11, h: 11, d: 11, dist: 36, a: 0.2, box: 354, rib: 44 },
+  { w: 7, h: 7, d: 7, dist: 42, a: 1.45, box: 44, rib: 354 },
+  { w: 13, h: 5, d: 9, dist: 39, a: 2.7, box: 145, rib: 44 },
+  { w: 6, h: 14, d: 6, dist: 41, a: 3.95, box: 218, rib: 44 },
+  { w: 9, h: 9, d: 9, dist: 37, a: 5.2, box: 312, rib: 44 }
+];
+for (const G of GIFTS) {
+  const pts = [];
+  const hw = G.w / 2, hd = G.d / 2;
+  for (let i = 0; i < 2150; i++) {
+    const face = i % 5;
+    const u = rnd() * 2 - 1, v = rnd();
+    let p;
+    if (face === 0) p = [u * hw, v * G.h, hd, 0, 0, 1];
+    else if (face === 1) p = [u * hw, v * G.h, -hd, 0, 0, -1];
+    else if (face === 2) p = [hw, v * G.h, u * hd, 1, 0, 0];
+    else if (face === 3) p = [-hw, v * G.h, u * hd, -1, 0, 0];
+    else p = [u * hw, G.h, (v * 2 - 1) * hd, 0, 1, 0];
+    const rib = face < 2 ? Math.abs(p[0]) < 1.1 : face < 4 ? Math.abs(p[2]) < 1.1 : Math.abs(p[0]) < 1.1 || Math.abs(p[2]) < 1.1;
+    pts.push({ p, rib, k: Math.floor(rnd() * 5) });
+  }
+  for (let i = 0; i < 250; i++) {
+    const side = i % 2 ? 1 : -1;
+    const q = rnd() * TAU;
+    const bx = side * (1.7 + Math.cos(q) * 1.7);
+    pts.push({ p: [bx, G.h + 1.2 + Math.sin(q) * 1.1, (rnd() - 0.5), 0, 1, 0], rib: true, k: 0 });
+  }
+  G.pts = pts;
+}
+
+/* ---------- year digits as a distance field ---------- */
+function arc(out, x, y, r, a0, a1) {
+  for (let i = 0; i <= 12; i++) {
+    const a = (a0 + (a1 - a0) * i / 12) * Math.PI / 180;
+    out.push([x + Math.cos(a) * r, y + Math.sin(a) * r]);
+  }
+  return out;
+}
+function segments(poly) {
+  const s = [];
+  for (let i = 1; i < poly.length; i++) s.push([poly[i - 1][0], poly[i - 1][1], poly[i][0], poly[i][1]]);
+  return s;
+}
+const D2 = (() => { const p = arc([], 0, -4, 4, 180, 390); p.push([-4, 8], [4.2, 8]); return segments(p); })();
+const D0 = (() => { const p = arc([], 0, -4, 4, 180, 360); arc(p, 0, 4, 4, 0, 180); p.push([-4, -4]); return segments(p); })();
+const D6 = (() => {
+  const p = arc([], 0, -3.8, 4.2, 320, 180);
+  p.push([-4.2, 3.6]);
+  arc(p, 0, 3.6, 4.2, 180, -180);
+  return segments(p);
+})();
+const D7 = segments([[-4, -8], [4, -8], [-1.4, 8]]);
+function sdf(segs, x, y) {
+  if (x < -11 || x > 11 || y < -15 || y > 15) return 9;
+  let best = 1e9;
+  for (let i = 0; i < segs.length; i++) {
+    const s = segs[i];
+    const dx = s[2] - s[0], dy = s[3] - s[1];
+    const h = clamp(((x - s[0]) * dx + (y - s[1]) * dy) / (dx * dx + dy * dy || 1));
+    const ex = x - s[0] - dx * h, ey = y - s[1] - dy * h;
+    const d = ex * ex + ey * ey;
+    if (d < best) best = d;
+  }
+  return Math.sqrt(best) - 1.9;
+}
+const YEAR_IN = 10.55, ROLL = 12.35, ROLL_DUR = 0.9, LAND = ROLL + ROLL_DUR, WISH = LAND + 0.35, FILM_END = 18;
+const yearCells = [];
+
+function computeYear(t) {
+  yearCells.length = 0;
+  yearNear.fill(0);
+  if (t < YEAR_IN) return;
+  const sc = easeBack((t - YEAR_IN) / 1.3) * 0.8;
+  if (sc < 0.03) return;
+  const cy = stageTop + SR * 0.215 + Math.sin(t * 2.1) * 0.35;
+  const roll = easeInOutBack((t - ROLL) / ROLL_DUR);
+  const moving = t > ROLL && t < LAND;
+  const digits = [D2, D0, D2];
+  const ADV = 14;
+  const x0 = Math.max(0, Math.floor(cx - 40 * sc)), x1 = Math.min(cols - 1, Math.ceil(cx + 40 * sc));
+  const y0 = Math.max(0, Math.floor(cy - 18 * sc * AR)), y1 = Math.min(rows - 1, Math.ceil(cy + 18 * sc * AR));
+  for (let y = y0; y <= y1; y++) for (let x = x0; x <= x1; x++) {
+    const lx = (x - cx) / sc, ly = (y - cy) / AR / sc;
+    let d = 99, edgeFade = false, last = false;
+    for (let k = 0; k < 3; k++) d = Math.min(d, sdf(digits[k], lx - (k - 1.5) * ADV, ly));
+    if (Math.abs(ly) <= 12) {
+      const qx = lx - 1.5 * ADV;
+      const e = Math.min(sdf(D6, qx, ly + roll * 22), sdf(D7, qx, ly - (1 - roll) * 22));
+      if (e < d) { d = e; last = true; edgeFade = moving && Math.abs(ly) > 8.5; }
+    }
+    const i = y * cols + x;
+    if (d * sc < 5) yearNear[i] = 1;
+    if (d <= 0) yearCells.push({ x, y, d: d * sc, edgeFade, last });
+  }
+}
+function drawYear(t) {
+  const flash = t > LAND ? Math.exp(-(t - LAND) * 2.2) : 0;
+  const tick = Math.floor(t * 7);
+  for (const c of yearCells) {
+    const r = hash(c.x, c.y);
+    if (c.edgeFade) { put(c.x, c.y, r < 0.5 ? ':' : '|', hsl(215, 40, 82, 0.6), 100); continue; }
+    const gold = c.last ? flash : 0;
+    if (c.d > -1.2) {
+      const ch = r < 0.5 ? '@' : r < 0.8 ? '#' : '8';
+      put(c.x, c.y, ch, gold > 0.08 ? hsl(44, 80, lerp(96, 72, gold)) : hsl(210, 30, 98), 100);
+    } else {
+      const k = hash(c.x, c.y, tick + Math.floor(r * 5));
+      const ch = '#*x+'[Math.floor(k * 4)];
+      put(c.x, c.y, ch, hsl(gold > 0.08 ? 44 : 212, 60, 80 + k * 16, 0.8 + k * 0.2), 100);
+    }
+  }
+  if (t >= LAND && t < LAND + 1.1) {
+    const q = t - LAND;
+    const bx = cx + 1.5 * 14 * 0.8, by = stageTop + SR * 0.215;
+    for (let i = 0; i < 70; i++) {
+      const a = hash(i, 91) * TAU, v = 14 + hash(i, 92) * 22;
+      const x = bx + Math.cos(a) * v * q;
+      const y = by + (Math.sin(a) * v * q + 16 * q * q) * AR;
+      put(x, y, q < 0.35 ? '*' : q < 0.7 ? '+' : '.', hsl(i % 2 ? 44 : ramp(i / 70), 70, 82, 1 - q / 1.1), 110);
+    }
+  }
+}
+
+/* ---------- greeting and sky shots ---------- */
+const WORDS = {
+  H: ['10001', '10001', '10001', '11111', '10001', '10001', '10001'],
+  A: ['01110', '10001', '10001', '11111', '10001', '10001', '10001'],
+  P: ['11110', '10001', '10001', '11110', '10000', '10000', '10000'],
+  Y: ['10001', '10001', '01010', '00100', '00100', '00100', '00100'],
+  N: ['10001', '11001', '11001', '10101', '10011', '10011', '10001'],
+  E: ['11111', '10000', '10000', '11110', '10000', '10000', '11111'],
+  W: ['10001', '10001', '10001', '10101', '10101', '11011', '10001'],
+  R: ['11110', '10001', '10001', '11110', '10100', '10010', '10001']
+};
+let greeting = [];
+const ARC_R = 68, ARC_APEX = 15;
+function buildGreeting() {
+  greeting = [];
+  const PX = 1.38, PY = 1.5;
+  const text = 'HAPPY NEW YEAR';
+  const widths = [...text].map(ch => ch === ' ' ? 4 : 8.4);
+  let along = -widths.reduce((a, b) => a + b) / 2;
+  let order = 0;
+  [...text].forEach((ch, i) => {
+    const th = (along + widths[i] / 2) / ARC_R;
+    along += widths[i];
+    if (ch === ' ') return;
+    const lx = Math.sin(th) * ARC_R, ly = ARC_APEX + ARC_R * (1 - Math.cos(th));
+    const glyph = WORDS[ch];
+    const on = (k, j) => j >= 0 && j < 7 && k >= 0 && k < 5 && glyph[j][k] === '1';
+    for (let j = 0; j < 7; j++) for (let k = 0; k < 5; k++) {
+      if (!on(k, j)) continue;
+      const white = (order === 1 && k === 0 && j > 1) || (order === 5 && k === 4 && j > 2) || (order === 6 && k === 0) || (order === 10 && k === 4 && j < 3);
+      for (const side of [-0.34, 0.34]) {
+        const u = (k - 2) * PX + side, v = (j - 3) * PY;
+        const gx = cx + lx + u * Math.cos(th) - v * Math.sin(th);
+        const gy = stageTop + (ly + u * Math.sin(th) + v * Math.cos(th)) * AR;
+        greeting.push({ fx: gx, fy: gy, x: Math.round(gx), y: Math.round(gy), th, order, white, seed: hash(k, j, order) });
+      }
+    }
+    order++;
+  });
+}
+function markGreeting(t) {
+  if (t < WISH) return;
+  for (const g of greeting) {
+    for (let dy = -1; dy <= 1; dy++) for (let dx = -2; dx <= 2; dx++) {
+      const i = (g.y + dy) * cols + g.x + dx;
+      if (i >= 0 && i < yearNear.length) yearNear[i] = 1;
+    }
+  }
+}
+function drawGreeting(t) {
+  if (t < WISH) return;
+  octx.font = 'bold ' + (1.3 * CW).toFixed(2) + 'px Menlo, Consolas, "DejaVu Sans Mono", monospace';
+  for (const g of greeting) {
+    const age = t - WISH - g.order * 0.09;
+    if (age < 0) continue;
+    const drop = (1 - easeBack(age / 0.35)) * 3;
+    octx.save();
+    octx.translate(ox + (g.fx + 0.5) * CW, (g.fy - drop + 0.5) * CH);
+    octx.rotate(g.th);
+    const lift = Math.exp(-age * 5) * 20 + 3 * Math.sin(t * 2.2 + g.seed * TAU);
+    octx.fillStyle = g.white ? hsl(45, 36, 88 + lift) : hsl(43, 68, 63 + g.seed * 8 + lift);
+    octx.fillText('#', 0, 0);
+    octx.restore();
+  }
+}
+const SHOT_GAP = 0.42;
+const shotTime = k => LAND + 0.05 + k * SHOT_GAP;
+const SPOTS = [[-46, 0.12], [47, 0.11], [-40, 0.38], [43, 0.36], [-52, 0.22], [52, 0.20], [-34, 0.30], [36, 0.46]];
+function drawShots(t) {
+  if (t < LAND) return;
+  const newest = Math.floor((t - shotTime(0)) / SHOT_GAP);
+  for (let k = Math.max(0, newest - 6); k <= newest; k++) {
+    const age = t - shotTime(k);
+    const spot = SPOTS[k % SPOTS.length];
+    const bx = cx + spot[0] + (hash(k, 61) - 0.5) * 10;
+    const by = stageTop + SR * (spot[1] + (hash(k, 62) - 0.5) * 0.05);
+    const gold = k % 2 === 0;
+    const hue = gold ? 43 : 215, sat = gold ? 88 : 28;
+    const put2 = (x, y, ch, col) => {
+      const X = Math.round(x), Y = Math.round(y);
+      if (X >= 0 && X < cols && Y >= 0 && Y < rows && !yearNear[Y * cols + X]) put(X, Y, ch, col, -300);
+    };
+    if (age < 0.5) {
+      const p = easeOut(age / 0.5);
+      const y = lerp(floorRow - 6, by, p);
+      const x = lerp(bx - spot[0] * 0.15, bx, p);
+      put2(x, y, '@', hsl(hue, sat, 90));
+      for (let j = 1; j < 10; j++) put2(x, y + j, j < 4 ? '|' : ':', hsl(hue, sat, 76, 1 - j / 10));
+      continue;
+    }
+    const q = age - 0.5;
+    if (q > 1.7) continue;
+    const spread = 1 - Math.exp(-q * 3.4);
+    for (let i = 0; i < 80; i++) {
+      const a = i / 80 * TAU + hash(k, i) * 0.12;
+      const reach = (i % 2 ? 23 : 14) * (0.85 + hash(i, k, 3) * 0.3);
+      for (let tr = 0; tr < 4; tr++) {
+        const s = Math.max(0, spread - tr * 0.07);
+        const x = bx + Math.cos(a) * reach * s;
+        const y = by + (Math.sin(a) * reach * s + 4.5 * q * q) * AR;
+        const fade = clamp((1.7 - q) / 1.1) * (1 - tr * 0.18);
+        if (q > 0.9 && hash(i, k, Math.floor(t * 14)) < 0.4) continue;
+        const ch = tr === 0 ? (q < 0.45 ? '@' : q < 1 ? '#' : '*') : tr === 1 ? '*' : tr === 2 ? '+' : ':';
+        put2(x, y, ch, hsl(hue, gold ? 95 : 35, (gold ? 68 : 90) - tr * 4, fade));
+      }
+    }
+    if (q < 0.3) halos.push({ x: bx, y: by, r: 10, c: hsl(hue, sat, 86, 0.8) });
+  }
+}
+
+/* ---------- scene layers ---------- */
+const halos = [];
+const flakes = [];
+for (let i = 0; i < 700; i++) {
+  const near = rnd();
+  flakes.push({ x: rnd(), y: rnd(), v: 0.015 + 0.035 * near, a: 0.22 + 0.78 * near, s: 0.4 + rnd() * 1.2, p: rnd() * TAU });
+}
+function drawSnow(st) {
+  const n = Math.min(700, Math.round(230 * cols / 124));
+  for (let i = 0; i < n; i++) {
+    const F = flakes[i];
+    const x = F.x * cols + Math.sin(st * F.s + F.p) * 0.9;
+    const y = ((F.y + st * F.v) % 1) * rows;
+    put(x, y, '+', 'rgba(248,250,255,' + F.a.toFixed(2) + ')', -1000);
+  }
+}
+function drawFall(t) {
+  if (t < 0.05 || t >= 0.39) return;
+  const p = (t - 0.05) / 0.34;
+  const y = lerp(-3, floorRow, p * p);
+  for (let k = 1; k <= 22; k++) put(cx, y - k, k < 9 ? '#' : '|', hsl(44, 80, 90 - k, 1 - k / 24), 80);
+  put(cx, y, '@', hsl(46, 100, 95), 90);
+  put(cx - 1, y, '#', hsl(44, 80, 82), 89);
+  put(cx + 1, y, '#', hsl(44, 80, 82), 89);
+  halos.push({ x: cx, y, r: 11, c: hsl(44, 80, 86, 0.85) });
+}
+function drawDisc(t, rot) {
+  if (t < 0.39) return;
+  const age = t - 0.39;
+  const s = easeOut(age / 1.0);
+  const Rd = 0.8 * 124;
+  const ry = Rd * AR * 0.28;
+  const flash = t > 8.95 ? Math.exp(-(t - 8.95) * 4) * 22 : 0;
+  const y0 = Math.max(0, Math.floor(floorRow - ry)), y1 = Math.min(rows - 1, Math.ceil(floorRow + ry));
+  for (let y = y0; y <= y1; y++) {
+    const dy = (y - floorRow) / (AR * 0.28);
+    for (let x = 0; x < cols; x++) {
+      const dx = x - cx;
+      const d = Math.sqrt(dx * dx + dy * dy) / Rd;
+      let ring = 0;
+      if (age < 1) for (let k = 0; k < 3; k++) {
+        const rr = (age - k * 0.12) * 1.3;
+        if (rr > 0 && Math.abs(d - rr) < 0.028) ring = 1 - age;
+      }
+      if (ring > 0) { put(x, y, '#', hsl(46, 60, 70 + ring * 20, clamp(ring * 2)), -490); continue; }
+      if (d > s || d > 1) continue;
+      const sa = Math.atan2(dy, dx);
+      const th = sa - rot;
+      const w = 0.009 + 0.024 * Math.abs(Math.sin(sa));
+      const spoke = Math.abs(((th / (TAU / 8)) % 1 + 1.5) % 1 - 0.5) * (TAU / 8) * d;
+      const pat = Math.abs(d - 0.97) < w || Math.abs(d - 0.9) < w * 0.8 ||
+        Math.abs(d - (0.66 + 0.17 * Math.abs(Math.sin(th * 8)))) < w ||
+        Math.abs(d - 0.58) < w * 1.2 || Math.abs(d - 0.2) < w ||
+        (d < 0.52 && d > 0.2 && spoke < 0.014) ||
+        (d > 0.34 && d < 0.46 && Math.abs(spoke - (0.46 - d) * 0.55) < 0.012);
+      const sweep = Math.pow(Math.max(0, Math.cos(sa - t * 1.1)), 14) * 11;
+      const pulse = t > 1.6 && Math.abs(d - ((t * 0.3) % 1.2)) < 0.035 ? 10 : 0;
+      const lead = s < 0.995 && d > s - 0.05;
+      const r = hash(x, y);
+      if (lead) put(x, y, '#', hsl(46, 50, 84), -495);
+      else if (pat) put(x, y, r < 0.55 ? '#' : r < 0.8 ? '=' : '+', hsl(46, 34, 56 + r * 10 + sweep + pulse * 0.5 + flash), -500);
+      else if (r < 0.7) put(x, y, '-', hsl(46, 16 + 10 * (1 - d), 42 - d * 14 + sweep + pulse + flash), -500);
+    }
+  }
+  if (age < 1) for (let i = 0; i < 80; i++) {
+    const a = hash(i, 11) * TAU, v = 10 + hash(i, 12) * 42, up = 22 + hash(i, 13) * 34;
+    const x = cx + Math.cos(a) * v * age;
+    const y = floorRow + Math.sin(a) * v * age * AR * 0.28 - (up * age - 52 * age * age) * AR;
+    put(x, y, age < 0.35 ? '*' : age < 0.65 ? '+' : '.', hsl(44, 80, 82, 1 - age), 70);
+  }
+  if (t > 1.5) for (let i = 0; i < 26; i++) {
+    const p = (t * (0.12 + hash(i, 21) * 0.12) + hash(i, 22)) % 1;
+    const a = hash(i, 23) * TAU + rot;
+    put(cx + Math.sin(a) * 60, floorRow + Math.cos(a) * 60 * AR * 0.28 - p * 18 * AR, p < 0.5 ? '+' : '.', hsl(44, 66, 76, (1 - p) * clamp(t - 1.5)), 20);
+  }
+}
+function drawApron(t) {
+  if (t < 0.39) return;
+  const s = easeOut((t - 0.39) / 1.0);
+  const Rd = 0.8 * 124, ry = Rd * AR * 0.28, band = 31;
+  const end = Math.min(rows - 1, Math.ceil(floorRow + ry + band * AR));
+  const edgeAt = dx => dx < Rd ? floorRow + Math.sqrt(Rd * Rd - dx * dx) * AR * 0.28 + 2.5 : floorRow;
+  const silver = (l, a = 1) => hsl(216, 24, l, a);
+  const tick = Math.floor(t * 4);
+  for (let x = 0; x < cols; x++) {
+    const off = x - cx, dx = Math.abs(off);
+    if (dx > (Rd + band) * s || dx > Rd - 0.5 && dx < Rd + 3) continue;
+    const edge = Math.ceil(edgeAt(dx));
+    const arch = Math.abs(Math.sin(Math.PI * off / 12));
+    const dip = 1 + Math.round(2 * arch);
+    const wave = Math.pow(Math.max(0, Math.cos(off * 0.055 - t * 1.4)), 10) * 16;
+    for (let y = Math.max(edge, Math.ceil(floorRow)); y <= end; y++) {
+      if (y > floorRow + (ry + band * AR) * s) break;
+      const k = y - edge;
+      const fade = clamp((end - y) / 5);
+      const h = hash(x, y);
+      if (k === 0) put(x, y, '=', silver(72 + wave), -520);
+      else if (k === dip) put(x, y, arch > 0.93 ? '@' : arch < 0.25 ? '*' : '#', silver(78 + wave), -519);
+      else if (k < dip) put(x, y, ':', silver(52 + wave), -520);
+      else if (k === 5) {
+        const m = ((Math.round(off) % 4) + 4) % 4;
+        put(x, y, m === 0 ? 'o' : '-', silver((m === 0 ? 76 : 46) + wave), -520);
+      }
+      else if (k === 9 && ((Math.round(off) % 8) + 8) % 8 === 0) put(x, y, '+', silver(78 + wave, fade), -520);
+      else if (k === 14) put(x, y, ((Math.round(off) % 3) + 3) % 3 === 0 ? '+' : '.', silver(66 + wave, fade), -520);
+      else if (hash(x, y, tick) < 0.006) put(x, y, '*', silver(94, fade), -518);
+      else {
+        const stripe = k % 2 === 0;
+        put(x, y, stripe ? '-' : '.', silver((stripe ? 36 : 30) + (h - 0.5) * 8 + wave, 0.35 + 0.65 * fade), -520);
+      }
+    }
+  }
+}
+function drawTrunk(t) {
+  if (t < 1.05) return;
+  const bottom = Math.round(floorRow), stageTop = Math.round(baseRow - 0.07 * treeH);
+  const p = clamp((t - 1.05) / 0.45);
+  const n = Math.round((bottom - stageTop) * p);
+  for (let k = 0; k <= n; k++) {
+    const y = bottom - k;
+    const flare = Math.pow(clamp(1 - k / ((bottom - stageTop) * 0.3)), 2);
+    const half = 3.4 + 1.6 * flare;
+    for (let x = Math.ceil(cx - half); x <= cx + half; x++) {
+      const u = (x - cx) / half;
+      const shade = clamp(1 - Math.abs(u + 0.3) * 0.95);
+      const fresh = p < 1 && k > n - 2 ? 8 : 0;
+      put(x, y, '#8%@'[Math.floor(hash(x, y, 3) * 4)], hsl(20, 46, 2 + 13 * shade + fresh), 4 * (1 - u * u));
+    }
+  }
+}
+function drawTree(t, rot) {
+  const F = growthF(t);
+  if (F <= 0) return;
+  winner.fill(-1);
+  winZ.fill(-1e9);
+  const sr = Math.sin(rot), cr = Math.cos(rot);
+  const limit = Math.min(F, 1.01);
+  for (let i = 0; i < NB; i++) {
+    const f = pF[i];
+    if (f > limit) continue;
+    const g = (F - f) / 0.09;
+    const r = g >= 1 ? pR[i] : pR[i] * (0.15 + 0.85 * g * (2 - g));
+    const x = (cx + r * (pS[i] * cr + pC[i] * sr) + 0.5) | 0;
+    const z = r * (pC[i] * cr - pS[i] * sr);
+    const y = Math.round(baseRow - f * treeH + pD[i] * AR + z * tilt);
+    if (x < 0 || x >= cols || y < 0 || y >= rows) continue;
+    const c = y * cols + x;
+    if (z > winZ[c]) { winZ[c] = z; winner[c] = i; }
+  }
+  const tick = Math.floor(t * 6);
+  for (let c = 0; c < winner.length; c++) {
+    const i = winner[c];
+    if (i < 0) continue;
+    const x = c % cols, y = (c / cols) | 0;
+    const nx = pS[i] * cr + pC[i] * sr, nz = pC[i] * cr - pS[i] * sr;
+    const lit = smooth((nx * -0.86 + nz * 0.5 + 0.45) / 1.4);
+    const hi = clamp((t - pBirth[i] - 0.5) / 0.8);
+    let B = clamp(lerp(0.17 + 0.2 * lit, pB[i] * (0.3 + 0.62 * lit), hi) + 0.04);
+    let frost = pFrost[i] * hi * clamp((lit - 0.5) * 2.4);
+    const dim = yearNear[c] === 1;
+    if (dim) { B *= 0.25; frost = 0; }
+    let band = Math.min(4, Math.floor(B * 5.4));
+    const nb = hash(i, 5);
+    if (nb < 0.07) band = Math.max(0, band - 1);
+    else if (nb > 0.93) band = Math.min(4, band + 1);
+    let ch = F - pF[i] < 0.035 && t < 6.15 ? '#' : '8&%#@'[band];
+    let col = TREE_COL[(Math.round(B * 31) * 4 + Math.floor(hash(i, 6) * 4)) * 5 + Math.round(frost * 4)];
+    if (dim) col = TREE_COL[Math.round(B * 20) * 20];
+    if (!dim && pFlag[i] && t > tierLit[pTier[i]]) col = hsl(42, 66, 24 + 30 * lit);
+    if (!dim && hi >= 1 && hash(x, y, tick) < 0.0012) { ch = '*'; col = '#ffffff'; }
+    put(x, y, ch, col, winZ[c]);
+  }
+}
+function drawBaubles(t, rot) {
+  for (const b of baubles) {
+    const age = t - b.birth;
+    if (age <= 0) continue;
+    const phi = b.a + rot;
+    const z = b.r * Math.cos(phi);
+    if (z < -b.r * 0.2) continue;
+    const x = Math.round(cx + b.r * Math.sin(phi));
+    const y = Math.round(baseRow - b.f * treeH + b.d * AR + z * tilt - (1 - easeBack(age / 0.45, 2.4)) * 4);
+    const lit = smooth((Math.sin(phi) * -0.86 + Math.cos(phi) * 0.5 + 0.45) / 1.4);
+    const shape = b.big ? [' @@@ ', '@@@@@', ' @O@ '] : ['@@@', '@O@'];
+    const half = (shape[0].length - 1) / 2;
+    shape.forEach((line, j) => {
+      for (let k = 0; k < line.length; k++) {
+        if (line[k] === ' ') continue;
+        const dx = k - half;
+        let ch = line[k];
+        let col = hsl(b.hue, b.hue === 42 ? 78 : 82, 48 + 18 * lit - j * 5 - dx * 3);
+        if (j === (b.big ? 1 : 0) && dx === -1) { ch = '*'; col = hsl(b.hue, 50, 92); }
+        put(x + dx, y + j, ch, col, z + 4);
+      }
+    });
+  }
+}
+function drawLights(t, rot) {
+  if (t < 5.95) return;
+  for (const L of lights) {
+    const age = t - L.on;
+    if (age < 0) continue;
+    const phi = L.a + rot;
+    const z = L.r * Math.cos(phi);
+    if (z < -L.r * 0.25) continue;
+    const x = Math.round(cx + L.r * Math.sin(phi));
+    const y = Math.round(baseRow - L.f * treeH + L.d * AR + z * tilt);
+    const tw = Math.sin(t * (2.5 + L.seed * 4) + L.seed * 40);
+    const flash = Math.exp(-age * 6);
+    const l = 62 + 10 * tw + flash * 30;
+    if (L.kind === 0) {
+      put(x, y, L.seed < 0.5 ? 'o' : '*', hsl(42, 80, l - 6), z + 1.5);
+    } else {
+      const col = L.kind === 1 ? hsl(44, 90, l + 6) : hsl(46, 30, l + 24);
+      put(x, y, '@', col, z + 2);
+      if (tw > 0.55) {
+        put(x - 1, y, '+', col, z + 1.8);
+        put(x + 1, y, '+', col, z + 1.8);
+      }
+    }
+  }
+}
+const CLOSE_AT = birthOf(0.96);
+function drawRing(t, rot) {
+  if (t < 1.2) return;
+  const q = clamp((t - CLOSE_AT) / 0.2);
+  if (q >= 1) return;
+  const F = growthF(t);
+  const f = lerp(Math.min(F + 0.02, 1), 1, q);
+  const R = (widthAt(f) * 1.14 + 2) * (1 + 0.035 * Math.sin(t * 9)) * (1 - q);
+  const yc = baseRow - f * treeH;
+  const sweep = clamp((t - 1.2) / 0.6);
+  const passed = phi => ((((phi - Math.PI) % TAU) + TAU) % TAU) <= sweep * TAU;
+  const point = (r, phi, dy, ch, col, bias) => {
+    const z = r * Math.cos(phi);
+    put(cx + r * Math.sin(phi), yc + z * tilt + dy, ch, col, z + bias);
+  };
+  for (let k = 3; k >= 0; k--) {
+    const rr = R + k * 1.7 * (1 - q);
+    for (let j = 0; j < 300; j++) {
+      const phi = j / 300 * TAU - t * 1.4;
+      if (!passed(phi)) continue;
+      if (k === 0) {
+        point(rr, phi, -2, '#', hsl(48, 50, 90, 0.35), 1);
+        point(rr, phi, -1, '#', hsl(48, 60, 92, 0.65), 1.1);
+        point(rr, phi, 0, '#', hsl(48, 70, 95), 1.2);
+      } else if (hash(j, k) < 1 - k * 0.2) {
+        point(rr, phi, 0, '#', hsl(j / 300 * 360 + t * 90, 90, 70, 0.85 - k * 0.2), 0.8);
+      }
+    }
+  }
+  if (sweep < 1) {
+    const phi = Math.PI + sweep * TAU;
+    point(R, phi, 0, '@', '#ffffff', 8);
+    point(R, phi - 0.04, 0, '@', '#ffffff', 8);
+    const z = R * Math.cos(phi);
+    halos.push({ x: cx + R * Math.sin(phi), y: yc + z * tilt, r: 9, c: hsl(48, 80, 90, 0.9) });
+  }
+  if (t < 1.8) return;
+  for (let w = 0; w < 2; w++) {
+    const p = (t * 1.3 + w * 0.5) % 1;
+    for (let j = 0; j < 130; j++) point(R * (1.04 + p * 0.32), j / 130 * TAU, 0, p < 0.5 ? ':' : '.', hsl(48, 40, 85, 1 - p), 0);
+  }
+  for (let i = 0; i < 54; i++) {
+    const clock = t / 0.9 + hash(i, 31);
+    const p = clock % 1;
+    const a = hash(i, 32, Math.floor(clock)) * TAU;
+    const r = R * (1 + p * 0.45);
+    point(r, a, (-6 * p + 14 * p * p) * AR, p < 0.35 ? '*' : p < 0.7 ? '+' : '.', hsl(hash(i, 33) * 360, 70, 82, 1 - p), 3);
+  }
+  for (let i = 0; i < 14; i++) {
+    const p = (t * 0.9 + hash(i, 41)) % 1;
+    put(cx + (hash(i, 42) - 0.5) * R * 0.8, yc - p * 12 * AR, p < 0.5 ? '*' : '.', hsl(48, 60, 90, 1 - p), 50);
+  }
+}
+function drawStar(t) {
+  if (t < 5.27) return;
+  const y = starRow;
+  const gp = ((t - 6.2) % 3.6) / 3.6;
+  const glint = t > 6.2 && gp < 0.12 ? Math.sin(gp / 0.12 * Math.PI) : 0;
+  const gold = (l, a = 1) => hsl(46, 92, l + glint * 12, a);
+  const open = clamp((t - 5.65) / 0.52);
+  const block = open < 0.35 ? ['#@#'] : ['   ###   ', '  #####  ', '#########', '@@@@@@@@@', ' ####### ', '  #####  '];
+  const mid = open < 0.35 ? 0 : 3;
+  block.forEach((line, j) => {
+    for (let k = 0; k < line.length; k++) {
+      if (line[k] === ' ') continue;
+      const core = Math.abs(k - (line.length - 1) / 2) < 2 && j === mid;
+      put(cx - (line.length - 1) / 2 + k, y + j - (open < 0.35 ? 0 : 3), line[k], core ? hsl(48, 100, 86) : gold(j > mid ? 56 : 66), 62);
+    }
+  });
+  if (open > 0) {
+    const e = easeBack(open) * (1 + 0.04 * Math.sin(t * 1.8) + glint * 0.15);
+    for (let x = 5; x <= 16 * e; x++) {
+      const a = 1 - x / 23;
+      put(cx + x, y, '-', gold(64, a), 61);
+      put(cx - x, y, '-', gold(64, a), 61);
+    }
+    for (let k = 4; k <= 12 * e; k++) put(cx, y - k, k > 10 * e ? ':' : '|', gold(70, 1 - k / 21), 61);
+    for (let k = 4; k <= 9 * e; k++) {
+      const ch = k > 8 * e ? '.' : null;
+      put(cx + k, y - k, ch || '/', gold(66, 1 - k / 16), 60);
+      put(cx - k, y - k, ch || '\\', gold(66, 1 - k / 16), 60);
+    }
+    for (let k = 3; k <= 6 * e; k++) put(cx, y + k, '|', gold(60), 61);
+  }
+  halos.push({ x: cx, y, r: 6 + 4 * open + glint * 4, c: gold(66, 0.55) });
+}
+function drawComets(t, rot) {
+  const p = (t - 5.95) / 3;
+  if (p < 0 || p > 1.16) return;
+  const fEnd = (baseRow - floorRow) / treeH;
+  const at = (pk, k) => {
+    const f = 1 - pk * (1 - fEnd);
+    const r = widthAt(f) * 1.1 + 0.8;
+    const phi = pk * 4 * TAU + k * Math.PI + rot;
+    const z = r * Math.cos(phi);
+    return { x: cx + r * Math.sin(phi), y: baseRow - f * treeH + z * tilt, z: z + 3 };
+  };
+  const drain = p > 1 ? 1 - (p - 1) / 0.16 : 1;
+  for (let k = 0; k < 2; k++) {
+    for (let j = 109; j >= 1; j--) {
+      const s = j / 110;
+      const pk = p - s * 0.17;
+      if (pk < 0 || pk > 1) continue;
+      const P = at(pk, k);
+      const loose = Math.max(0, s - 0.4);
+      const jx = (hash(j, k, 1) - 0.5) * loose * 9;
+      const jy = (hash(j, k, 2) - 0.5) * loose * 5 + loose * 6;
+      const ch = s < 0.25 ? '#' : s < 0.5 ? '*' : s < 0.75 ? '+' : '.';
+      const alpha = (1 - s * 0.7) * clamp((1 - pk) / 0.1) * drain;
+      const col = k ? hsl(215, 28, 88 - s * 20, alpha) : hsl(43, 82, 70 - s * 18, alpha);
+      put(P.x + jx, P.y + jy, ch, col, P.z);
+      if (s < 0.2) put(P.x + jx, P.y + jy + 1, ch, col, P.z - 0.1);
+    }
+    if (p > 1) continue;
+    const P = at(p, k);
+    const col = k ? hsl(215, 30, 86) : hsl(43, 85, 66);
+    for (let dy = -1; dy <= 1; dy++) for (let dx = -2; dx <= 2; dx++) {
+      if (Math.abs(dx) === 2 && dy) continue;
+      const mid = !dy && Math.abs(dx) < 2;
+      put(P.x + dx, P.y + dy, '@', mid ? '#ffffff' : col, P.z + 5);
+    }
+    const len = 3 + Math.floor(hash(k, Math.floor(t * 14)) * 3);
+    for (let s = 1; s <= len; s++) {
+      put(P.x + 2 + s, P.y, '-', col, P.z + 4);
+      put(P.x - 2 - s, P.y, '-', col, P.z + 4);
+      if (s < len - 1) {
+        put(P.x, P.y + 1 + s, '|', col, P.z + 4);
+        put(P.x, P.y - 1 - s, '|', col, P.z + 4);
+      }
+    }
+    halos.push({ x: P.x, y: P.y, r: 8, c: col });
+  }
+}
+function drawGifts(t, rot) {
+  GIFTS.forEach((G, gi) => {
+    const p = (t - (9.05 + 0.26 * gi)) / 0.42;
+    if (p <= 0) return;
+    const sc = easeBack(p, 2.2);
+    const phi = G.a + rot;
+    const s = Math.sin(phi), c = Math.cos(phi);
+    const gx = cx + G.dist * s, gz = G.dist * c;
+    const gy = floorRow + gz * AR * 0.28;
+    for (const q of G.pts) {
+      const v = q.p;
+      const nx = v[3] * c + v[5] * s, nz = v[5] * c - v[3] * s;
+      if (!v[4] && nz < -0.05) continue;
+      const lx = (v[0] * c + v[2] * s) * sc, lz = (v[2] * c - v[0] * s) * sc;
+      const x = gx + lx, y = gy - v[1] * sc * AR + lz * tilt;
+      const lit = v[4] ? 1 : clamp((nx * -0.86 + nz * 0.5 + 0.35) / 1.35);
+      const hue = q.rib ? G.rib : G.box;
+      const sat = hue === 44 ? 66 : 72;
+      const l = v[4] ? (q.rib ? 74 : 56) : 7 + lit * (q.rib ? 58 : 42);
+      const ch = q.rib ? (v[4] ? (hash(Math.round(x), Math.round(y)) < 0.5 ? '#' : '=') : '|') : '#@%&8'[q.k];
+      put(x, y, ch, hsl(hue, sat, l), gz + lz + (q.rib ? 0.4 : 0) + (v[4] ? 0.2 : 0));
+    }
+  });
+}
+function drawDust(t, rot) {
+  const F = growthF(t);
+  if (F < 0.3) return;
+  const fade = clamp((F - 0.3) * 3);
+  for (let i = 0; i < 170; i++) {
+    const f = (hash(i, 51) + t * (0.015 + hash(i, 52) * 0.025)) % 1;
+    if (f > F) continue;
+    const r = widthAt(f) * (1.1 + hash(i, 53) * 0.4) + 2;
+    const a = hash(i, 54) * TAU + t * 0.3 + rot * 0.3;
+    const z = r * Math.cos(a);
+    put(cx + r * Math.sin(a), baseRow - f * treeH + z * tilt, '.+*'[i % 7 === 0 ? 2 : i % 3 === 0 ? 1 : 0], hsl(i * 47, 55, 82, 0.65 * fade), z);
+  }
+}
+function drawHalos(t) {
+  const tick = Math.floor(t * 9);
+  for (const h of halos) {
+    const ry = h.r * AR;
+    for (let y = Math.max(0, Math.floor(h.y - ry)); y <= Math.min(rows - 1, Math.ceil(h.y + ry)); y++) {
+      for (let x = Math.max(0, Math.floor(h.x - h.r)); x <= Math.min(cols - 1, Math.ceil(h.x + h.r)); x++) {
+        const i = y * cols + x;
+        if (chars[i] !== undefined) continue;
+        const d = Math.hypot(x - h.x, (y - h.y) / AR) / h.r;
+        if (d >= 1 || hash(x, y, tick) > (1 - d) * 0.6) continue;
+        chars[i] = d < 0.35 ? '+' : d < 0.65 ? ':' : '.';
+        colr[i] = h.c;
+      }
+    }
+  }
+}
+
+/* ---------- start screen word ---------- */
+const FONT = {
+  P: ['11110', '10001', '10001', '11110', '10000', '10000', '10000'],
+  L: ['10000', '10000', '10000', '10000', '10000', '10000', '11111'],
+  A: ['01110', '10001', '10001', '11111', '10001', '10001', '10001'],
+  Y: ['10001', '10001', '01010', '00100', '00100', '00100', '00100']
+};
+function drawPlay(st) {
+  const x0 = Math.round(cx - 34), y0 = Math.round(rows * 0.5 - 7);
+  [...'PLAY'].forEach((letter, li) => {
+    FONT[letter].forEach((line, j) => {
+      for (let k = 0; k < 5; k++) {
+        if (line[k] !== '1') continue;
+        for (let dy = 0; dy < 2; dy++) for (let dx = 0; dx < 3; dx++) {
+          const x = x0 + li * 18 + k * 3 + dx, y = y0 + j * 2 + dy;
+          const tw = Math.sin(st * 2.4 + hash(x, y) * TAU);
+          put(x, y, tw > 0.8 ? '*' : '#', hsl(44, 40, 82 + tw * 10), 10);
+        }
+      }
+    });
+  });
+}
+
+/* ---------- audio ---------- */
+let ac = null, bus = null, master = null, noiseBuf = null, impulse = null;
+const DEG = [0, 2, 4, 7, 9];
+const note = i => 523.25 * Math.pow(2, (DEG[((i % 5) + 5) % 5] + 12 * Math.floor(i / 5)) / 12);
+
+function initAudio() {
+  const AC = window.AudioContext || window.webkitAudioContext;
+  if (!AC) return;
+  if (!ac) {
+    ac = new AC();
+    const sr = ac.sampleRate;
+    noiseBuf = ac.createBuffer(1, sr * 2, sr);
+    const n = noiseBuf.getChannelData(0);
+    for (let i = 0; i < n.length; i++) n[i] = Math.random() * 2 - 1;
+    impulse = ac.createBuffer(2, Math.floor(sr * 2.4), sr);
+    for (let c = 0; c < 2; c++) {
+      const d = impulse.getChannelData(c);
+      for (let i = 0; i < d.length; i++) d[i] = (Math.random() * 2 - 1) * Math.pow(1 - i / d.length, 3);
+    }
+  }
+  ac.resume();
+  if (master) master.disconnect();
+  bus = ac.createGain();
+  const dry = ac.createGain(), wet = ac.createGain(), conv = ac.createConvolver();
+  const comp = ac.createDynamicsCompressor();
+  master = ac.createGain();
+  dry.gain.value = 0.85;
+  wet.gain.value = 0.32;
+  master.gain.value = 1.3;
+  conv.buffer = impulse;
+  comp.threshold.value = -16;
+  comp.ratio.value = 4;
+  bus.connect(dry);
+  bus.connect(conv);
+  conv.connect(wet);
+  dry.connect(comp);
+  wet.connect(comp);
+  comp.connect(master);
+  master.connect(ac.destination);
+}
+function output(node, pan) {
+  if (pan && ac.createStereoPanner) {
+    const p = ac.createStereoPanner();
+    p.pan.value = pan;
+    node.connect(p);
+    p.connect(bus);
+  } else node.connect(bus);
+}
+function envelope(when, attack, peak, dur) {
+  const g = ac.createGain();
+  g.gain.value = 0;
+  g.gain.setValueAtTime(0, when);
+  g.gain.linearRampToValueAtTime(peak, when + attack);
+  g.gain.exponentialRampToValueAtTime(0.0001, when + dur);
+  return g;
+}
+function glide(f0, f1, when, dur, vol, type = 'sine', slide = dur, attack = 0.005) {
+  const o = ac.createOscillator();
+  o.type = type;
+  o.frequency.setValueAtTime(f0, when);
+  if (f1 !== f0) o.frequency.exponentialRampToValueAtTime(f1, when + slide);
+  const g = envelope(when, attack, vol, dur);
+  o.connect(g);
+  output(g, 0);
+  o.start(when);
+  o.stop(when + dur + 0.03);
+}
+function bell(f, when, vol, dur = 1.2, pan = 0) {
+  [[1, 1], [2.76, 0.2], [5.4, 0.07]].forEach(([m, level]) => {
+    if (f * m > ac.sampleRate / 2.2) return;
+    const o = ac.createOscillator();
+    o.frequency.value = f * m;
+    const g = envelope(when, 0.004, vol * level, dur);
+    o.connect(g);
+    output(g, pan);
+    o.start(when);
+    o.stop(when + dur + 0.03);
+  });
+}
+function noise(when, dur, vol, f0, f1, Q = 1.2, attack = 0.005, pan = 0) {
+  const s = ac.createBufferSource();
+  s.buffer = noiseBuf;
+  s.loop = true;
+  const b = ac.createBiquadFilter();
+  b.type = 'bandpass';
+  b.Q.value = Q;
+  b.frequency.setValueAtTime(f0, when);
+  if (f1 !== f0) b.frequency.exponentialRampToValueAtTime(f1, when + dur);
+  const g = envelope(when, attack, vol, dur);
+  s.connect(b);
+  b.connect(g);
+  output(g, pan);
+  s.start(when, Math.random());
+  s.stop(when + dur + 0.03);
+}
+const pad = (f, when, dur, vol) => glide(f, f, when, dur, vol, 'sine', dur, 0.5);
+function leaves(when, freq, vol, dur, pan) {
+  const s = ac.createBufferSource();
+  s.buffer = noiseBuf;
+  s.loop = true;
+  const b = ac.createBiquadFilter();
+  b.type = 'bandpass';
+  b.Q.value = 1.4;
+  b.frequency.value = freq;
+  const g = ac.createGain();
+  g.gain.value = 0;
+  g.gain.setValueAtTime(0, when);
+  for (let x = 0.07; x < dur - 0.1; x += 0.04 + Math.random() * 0.07) {
+    const swell = Math.sin(Math.PI * x / dur);
+    g.gain.linearRampToValueAtTime(vol * swell * (0.2 + Math.random() * 0.8) + 0.0002, when + x);
+  }
+  g.gain.exponentialRampToValueAtTime(0.0001, when + dur);
+  s.connect(b);
+  b.connect(g);
+  output(g, pan);
+  s.start(when, Math.random());
+  s.stop(when + dur + 0.03);
+}
+const cues = [
+  [0.05, n => { glide(2400, 620, n, 0.34, 0.07); bell(note(12), n, 0.07, 0.7); }],
+  [0.39, n => {
+    glide(120, 44, n, 0.55, 0.45);
+    noise(n, 1.2, 0.12, 250, 2400, 0.9, 0.35);
+    bell(note(-10), n, 0.16, 2.4, -0.2);
+    bell(note(-7), n + 0.02, 0.13, 2.4, 0.2);
+    [10, 12, 14].forEach((k, i) => bell(note(k), n + 0.15 + i * 0.13, 0.05, 0.8, (i - 1) * 0.5));
+  }],
+  [1.05, n => {
+    for (let i = 0; i < 6; i++) {
+      const w = n + i * 0.075;
+      glide(170 + i * 28, 120 + i * 22, w, 0.09, 0.17, 'triangle');
+      noise(w, 0.03, 0.08, 1700 + i * 120, 1700 + i * 120, 2);
+    }
+  }],
+  [1.2, n => {
+    noise(n, 0.62, 0.11, 400, 3200, 2, 0.3);
+    glide(330, 990, n, 0.62, 0.07, 'sine', 0.6, 0.1);
+    bell(note(7), n + 0.6, 0.1, 1.1);
+  }],
+  [1.8, n => { leaves(n, 3100, 0.045, 3.6, -0.35); leaves(n, 6200, 0.025, 3.6, 0.35); }],
+  [5.27, n => {
+    for (let i = 0; i < 5; i++) bell(note(5 + i), n + i * 0.065, 0.07, 0.6);
+    [5, 7, 8, 10].forEach((k, i) => bell(note(k), n + 0.38, 0.1, 2.0, i % 2 ? 0.6 : -0.6));
+    noise(n + 0.38, 1.3, 0.035, 7000, 8200, 1.5, 0.15);
+  }],
+  [5.95, n => {
+    noise(n, 1.6, 0.08, 4200, 500, 2, 0.3);
+    for (let i = 0; i < 24; i++) bell(note(17 - Math.floor(i * 0.7)), n + i * 0.125, 0.045, 0.6, i % 2 ? 0.95 : -0.95);
+  }],
+  [8.95, n => {
+    [0, 2, 3, 5].forEach(k => pad(note(k - 5), n, 3, 0.07));
+    bell(note(10), n, 0.09, 1.8);
+  }],
+  [YEAR_IN, n => {
+    for (let i = 0; i < 7; i++) bell(note(5 + i), n + i * 0.07, 0.07, 0.9, -0.8 + i * 0.27);
+    for (let j = 0; j < 8; j++) {
+      const w = n + 0.35 + j * 0.17, v = 1 - j * 0.09;
+      noise(w, 0.05, 0.07 * v, 6000, 6000, 2);
+      [2093, 2349, 2637, 3136].forEach((f, i) => bell(f * (1 + (i - 1.5) * 0.006), w, 0.012 * v, 0.14));
+    }
+  }],
+  [ROLL, n => {
+    for (let i = 0; i < 9; i++) {
+      const u = i / 8;
+      const w = n + (u * u * 0.35 + u * 0.65) * (ROLL_DUR - 0.12);
+      noise(w, 0.025, 0.1, 2600, 2600, 3);
+      glide(500 + i * 40, 380 + i * 40, w, 0.05, 0.08, 'triangle');
+    }
+    noise(n, ROLL_DUR, 0.05, 600, 3600, 2, 0.5);
+  }],
+  [LAND, n => {
+    glide(130, 55, n, 0.4, 0.3);
+    [5, 7, 8, 10, 12].forEach((k, i) => bell(note(k), n + i * 0.015, 0.09, 2.2, (i - 2) * 0.35));
+    noise(n, 1.1, 0.045, 6500, 8000, 1.4, 0.05);
+  }]
+];
+cues.push([WISH, n => {
+  [5, 7, 9, 10, 9, 12].forEach((k, i) => bell(note(k), n + i * 0.14, 0.08, 1.4, i % 2 ? 0.4 : -0.4));
+}]);
+for (let k = 0; k < 11; k++) {
+  const pan = SPOTS[k % SPOTS.length][0] > 0 ? 0.7 : -0.7;
+  cues.push([shotTime(k), n => noise(n, 0.48, 0.035, 900, 3200, 4, 0.2, pan)]);
+  cues.push([shotTime(k) + 0.5, n => {
+    glide(110, 48, n, 0.35, 0.16);
+    noise(n, 0.5, 0.1, 1400, 300, 0.8, 0.005, pan);
+    for (let j = 0; j < 12; j++) {
+      const f = 3000 + Math.random() * 4000;
+      noise(n + 0.12 + Math.random() * 0.8, 0.025, 0.045, f, f, 3, 0.003, pan);
+    }
+  }]);
+}
+GIFTS.forEach((G, i) => cues.push([9.05 + 0.26 * i, n => {
+  const f = 220 * Math.pow(2, i / 6);
+  glide(f, f * 3.2, n, 0.11, 0.16, 'sine', 0.075);
+  noise(n, 0.03, 0.07, 3000, 3000, 2);
+  bell(note(5 + i), n + 0.07, 0.1, 0.9, (i - 2) * 0.3);
+}]));
+
+function runAudio(prev, t) {
+  if (!ac || ac.state !== 'running') return;
+  const now = ac.currentTime + 0.01;
+  for (const [at, fn] of cues) if (prev < at && t >= at && t - at < 0.25) fn(now);
+  if (t >= 1.8 && t <= 5.4) {
+    const a = Math.floor(growthF(prev) / 1.12 * 40), b = Math.floor(growthF(t) / 1.12 * 40);
+    if (b > a && Math.random() < 0.75) bell(note(10 + Math.floor(Math.random() * 10)), now, 0.022, 0.5, Math.random() * 1.6 - 0.8);
+    const g0 = Math.floor((prev - 1.8) / 0.07), g1 = Math.floor((t - 1.8) / 0.07);
+    if (g1 > g0) {
+      const f = 2600 + Math.random() * 2400;
+      noise(now, 0.05, 0.018, f, f, 1.6, 0.008, Math.random() * 1.4 - 0.7);
+    }
+  }
+}
+
+/* ---------- main loop ---------- */
+let started = false, paused = false, t0 = 0, pausedAt = 0, prevT = -1, lostTime = 0;
+
+function start() {
+  initAudio();
+  if (paused) lostTime += performance.now() - pausedAt;
+  started = true;
+  paused = false;
+  t0 = performance.now();
+  prevT = -1;
+}
+function togglePause() {
+  const now = performance.now();
+  if (!paused) {
+    paused = true;
+    pausedAt = now;
+    if (ac) ac.suspend();
+  } else {
+    paused = false;
+    t0 += now - pausedAt;
+    lostTime += now - pausedAt;
+    if (ac) ac.resume();
+  }
+}
+const filmTime = () => ((paused ? pausedAt : performance.now()) - t0) / 1000;
+canvas.addEventListener('pointerup', () => {
+  if (!started) start();
+  else if (paused) togglePause();
+  else if (filmTime() >= FILM_END) start();
+});
+window.addEventListener('keydown', e => {
+  if (e.repeat) return;
+  if (!started && (e.code === 'Enter' || e.code === 'Space')) { e.preventDefault(); start(); }
+  else if (started && e.code === 'Space') { e.preventDefault(); togglePause(); }
+  else if (started && e.code === 'KeyR' && filmTime() >= FILM_END) start();
+});
+window.addEventListener('resize', layout);
+
+function frame() {
+  const clock = paused ? pausedAt : performance.now();
+  const snowT = (clock - lostTime) / 1000;
+  chars.fill(undefined);
+  colr.fill(undefined);
+  depth.fill(-1e9);
+  halos.length = 0;
+  drawSnow(snowT);
+  if (!started) {
+    drawPlay(snowT);
+  } else {
+    const t = filmTime();
+    const rot = t * 0.5;
+    if (!paused) { runAudio(prevT, t); prevT = t; }
+    computeYear(t);
+    markGreeting(t);
+    drawShots(t);
+    drawFall(t);
+    drawDisc(t, rot);
+    drawApron(t);
+    drawTrunk(t);
+    drawTree(t, rot);
+    drawBaubles(t, rot);
+    drawLights(t, rot);
+    drawDust(t, rot);
+    drawRing(t, rot);
+    drawStar(t);
+    drawComets(t, rot);
+    drawGifts(t, rot);
+    drawYear(t);
+    drawHalos(t);
+  }
+
+  octx.setTransform(1, 0, 0, 1, 0, 0);
+  octx.clearRect(0, 0, off.width, off.height);
+  octx.setTransform(DPR, 0, 0, DPR, 0, 0);
+  octx.font = 'bold ' + (0.95 * CH).toFixed(2) + 'px Menlo, Consolas, "DejaVu Sans Mono", monospace';
+  octx.textAlign = 'center';
+  octx.textBaseline = 'middle';
+  let last = null;
+  for (let y = 0, i = 0; y < rows; y++) {
+    for (let x = 0; x < cols; x++, i++) {
+      if (chars[i] === undefined) continue;
+      if (colr[i] !== last) octx.fillStyle = last = colr[i];
+      octx.fillText(chars[i], ox + (x + 0.5) * CW, (y + 0.5) * CH);
+    }
+  }
+
+  if (started) drawGreeting(filmTime());
+
+  ctx.globalCompositeOperation = 'source-over';
+  ctx.globalAlpha = 1;
+  ctx.fillStyle = bg;
+  ctx.fillRect(0, 0, canvas.width, canvas.height);
+  ctx.drawImage(off, 0, 0);
+  if ('filter' in ctx) {
+    ctx.globalCompositeOperation = 'screen';
+    ctx.filter = 'blur(' + (PW * DPR * 0.006).toFixed(1) + 'px)';
+    ctx.globalAlpha = 0.4;
+    ctx.drawImage(off, 0, 0);
+    ctx.filter = 'blur(' + (PW * DPR * 0.02).toFixed(1) + 'px)';
+    ctx.globalAlpha = 0.12;
+    ctx.drawImage(off, 0, 0);
+    ctx.filter = 'none';
+  }
+  requestAnimationFrame(frame);
+}
+layout();
+requestAnimationFrame(frame);
+</script>
+</body>
+</html>
